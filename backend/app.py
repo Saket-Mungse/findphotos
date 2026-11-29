@@ -325,23 +325,29 @@ def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def _bytes_to_cv2(image_bytes: bytes) -> Optional[np.ndarray]:
-    """Decode image bytes to an OpenCV BGR array. Falls back to Pillow for HEIC/HEIF."""
-    arr = np.frombuffer(image_bytes, dtype=np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if img is not None:
-        return img
-    # Pillow fallback: handles HEIC (when pillow-heif is installed), TIFF, etc.
+    """Decode image bytes to an OpenCV BGR array, respecting EXIF orientation."""
     try:
-        from PIL import Image as PILImage
-        pil_img = PILImage.open(io.BytesIO(image_bytes)).convert("RGB")
+        from PIL import Image as PILImage, ImageOps
+        pil_img = PILImage.open(io.BytesIO(image_bytes))
+        pil_img = ImageOps.exif_transpose(pil_img)  # Auto-rotate smartphone portrait/landscape
+        pil_img = pil_img.convert("RGB")
         return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
     except Exception:
-        return None
+        pass
+
+    arr = np.frombuffer(image_bytes, dtype=np.uint8)
+    return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
-def _extract_embeddings(img: np.ndarray) -> list[np.ndarray]:
+def _extract_embeddings(img: np.ndarray, min_det_score: float = DET_THRESHOLD) -> list[np.ndarray]:
     faces = state.face_app.get(img)
-    return [f.embedding for f in faces if f.det_score >= DET_THRESHOLD]
+    # Sort faces by bounding box area descending so the primary subject in selfies is always index 0
+    faces = sorted(
+        faces,
+        key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
+        reverse=True,
+    )
+    return [f.embedding for f in faces if f.det_score >= min_det_score]
 
 
 def _assign_cluster(embedding: np.ndarray, event_id: str) -> str:
@@ -559,43 +565,71 @@ async def identify(
     Accept a selfie image, return ALL matching photos from Qdrant.
 
     Strategy:
-      1. Extract face embedding from the selfie.
-      2. Query Qdrant for the 10 nearest vectors to find which cluster this
+      1. Auto-orient selfie via EXIF and extract face embedding (using det_score >= 0.35).
+      2. Verify whether any photos exist in Qdrant for this event_id.
+      3. Query Qdrant for the nearest vectors to find which cluster this
          face belongs to (using SIM_THRESHOLD as the confidence gate).
-      3. Fetch EVERY photo in that cluster (no top_k cap) so the attendee
-         sees all their photos, not just the closest 50 vectors.
-      4. If no cluster is confident enough, fall back to the raw top-50
-         nearest-neighbour results.
+      4. Fetch EVERY photo in that cluster so attendee sees all their photos.
+      5. Fallback to raw nearest-neighbour results (threshold >= 0.28).
     """
     image_bytes = await file.read()
     img = _bytes_to_cv2(image_bytes)
     if img is None:
         raise HTTPException(status_code=400, detail="Cannot decode image")
 
-    embeddings = _extract_embeddings(img)
+    # Use 0.35 min detection score for selfies (casual selfie lighting/angles)
+    embeddings = _extract_embeddings(img, min_det_score=0.35)
     if not embeddings:
-        return {"faces_detected": 0, "matches": [], "cluster_ids": []}
+        logger.warning("/identify: No face detected in uploaded selfie image")
+        return {"faces_detected": 0, "matches": [], "cluster_ids": [], "total_event_vectors": 0}
 
+    clean_event_id = event_id.strip() if event_id else None
+    event_filter = None
+    event_vector_count = -1
+
+    if clean_event_id:
+        event_filter = Filter(must=[FieldCondition(key="event_id", match=MatchAny(any=[clean_event_id]))])
+        try:
+            cnt = state.qdrant.count(
+                collection_name=QDRANT_COLLECTION,
+                count_filter=event_filter,
+                exact=True,
+            )
+            event_vector_count = cnt.count
+            logger.info(f"/identify: Event '{clean_event_id}' has {event_vector_count} vector(s) in Qdrant")
+        except Exception as e:
+            logger.warning(f"Could not count event vectors for '{clean_event_id}': {e}")
+
+    # If the event exists but has 0 vectors indexed, immediately inform the caller
+    if clean_event_id and event_vector_count == 0:
+        logger.warning(f"/identify: Event '{clean_event_id}' has 0 indexed photos in Qdrant!")
+        return {
+            "faces_detected": len(embeddings),
+            "matches": [],
+            "cluster_ids": [],
+            "total_event_vectors": 0,
+            "message": f"Event '{clean_event_id}' has 0 indexed photos on the server.",
+        }
+
+    # Primary face is the largest face detected in the selfie
     query_emb = embeddings[0]
 
     # ── Step 1: find which cluster(s) this face belongs to ────────────────────
-    
-    event_filter = None
-    if event_id:
-        event_filter = Filter(must=[FieldCondition(key="event_id", match=MatchAny(any=[event_id]))])
-
     seed = state.qdrant.query_points(
         collection_name=QDRANT_COLLECTION,
         query=query_emb.tolist(),
         query_filter=event_filter,
-        limit=10,
+        limit=15,
         with_payload=True,
     ).points
+
+    seed_scores = [round(h.score, 3) for h in seed]
+    logger.info(f"/identify: Seed match scores: {seed_scores}")
 
     cluster_ids: list[str] = []
     seen_clusters: set[str] = set()
     
-    sim_threshold = state.config.get("sim_threshold", 0.40)
+    sim_threshold = state.config.get("sim_threshold", 0.35)  # 0.35 for cross-camera robustness
     
     for hit in seed:
         if hit.score >= sim_threshold:
@@ -607,8 +641,8 @@ async def identify(
     # ── Step 2a: cluster found — fetch ALL photos in that cluster ─────────────
     if cluster_ids:
         must_conditions = [FieldCondition(key="cluster_id", match=MatchAny(any=cluster_ids))]
-        if event_id:
-            must_conditions.append(FieldCondition(key="event_id", match=MatchAny(any=[event_id])))
+        if clean_event_id:
+            must_conditions.append(FieldCondition(key="event_id", match=MatchAny(any=[clean_event_id])))
             
         cluster_filter = Filter(must=must_conditions)
         
@@ -639,10 +673,15 @@ async def identify(
 
         matches = list(seen_files.values())
         logger.info(f"/identify: cluster match — {len(cluster_ids)} cluster(s), {len(matches)} unique photos")
-        return {"faces_detected": len(embeddings), "matches": matches, "cluster_ids": cluster_ids}
+        return {
+            "faces_detected": len(embeddings),
+            "matches": matches,
+            "cluster_ids": cluster_ids,
+            "total_event_vectors": event_vector_count,
+        }
 
     # ── Step 2b: no confident cluster — fall back to raw top-50 results ───────
-    logger.info("/identify: no cluster above threshold — returning raw top-50 neighbours")
+    logger.info("/identify: no cluster above threshold — returning raw top-50 neighbours (cutoff: 0.28)")
     fallback = state.qdrant.query_points(
         collection_name=QDRANT_COLLECTION,
         query=query_emb.tolist(),
@@ -650,19 +689,28 @@ async def identify(
         limit=50,
         with_payload=True,
     ).points
-    matches = [
-        {
-            "photo_url": hit.payload.get("photo_url"),
-            "drive_file_id": hit.payload.get("drive_file_id"),
-            "filename": hit.payload.get("filename", ""),
-            "subfolder_name": hit.payload.get("subfolder_name"),
-            "cluster_id": hit.payload.get("cluster_id"),
-            "score": round(hit.score, 4),
-        }
-        for hit in fallback
-        if hit.score >= 0.3
-    ]
-    return {"faces_detected": len(embeddings), "matches": matches, "cluster_ids": []}
+
+    seen_fids = set()
+    matches = []
+    for hit in fallback:
+        fid = hit.payload.get("drive_file_id")
+        if fid and fid not in seen_fids and hit.score >= 0.28:
+            seen_fids.add(fid)
+            matches.append({
+                "photo_url": hit.payload.get("photo_url"),
+                "drive_file_id": fid,
+                "filename": hit.payload.get("filename", ""),
+                "subfolder_name": hit.payload.get("subfolder_name"),
+                "cluster_id": hit.payload.get("cluster_id"),
+                "score": round(hit.score, 4),
+            })
+
+    return {
+        "faces_detected": len(embeddings),
+        "matches": matches,
+        "cluster_ids": [],
+        "total_event_vectors": event_vector_count,
+    }
 
 
 @app.get("/stats")

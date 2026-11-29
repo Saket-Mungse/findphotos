@@ -269,6 +269,35 @@ export default function OrganizerScreen() {
     }
   };
 
+  const handleResyncCurrentEvent = async () => {
+    if (!activeEventId || !currentDbEvent?.drive_folder_id) {
+      alert('No Google Drive folder linked to this event. Please make sure the event has a valid Drive link.');
+      return;
+    }
+    try {
+      setIsIngesting(true);
+      setIngestProgress(null);
+      await ingestDriveFolder(currentDbEvent.drive_folder_id, activeEventId);
+      if (pollRef.current) clearInterval(pollRef.current);
+      pollRef.current = setInterval(async () => {
+        try {
+          const status = await getIngestStatus();
+          setIngestProgress(status);
+          if (!status.running) {
+            if (pollRef.current) clearInterval(pollRef.current);
+            pollRef.current = null;
+            setIsIngesting(false);
+            loadStats(activeEventId);
+            loadGalleryPage(0, false, activeEventId);
+          }
+        } catch {}
+      }, 4000);
+    } catch (err: unknown) {
+      setIsIngesting(false);
+      alert('Failed to start sync: ' + (err instanceof Error ? err.message : err));
+    }
+  };
+
   const handleDeleteEvent = async () => {
     if (!activeEventId) return;
     const msg = `Are you sure you want to delete all photos for event "${currentDbEvent?.name || activeEventId}"?`;
@@ -373,6 +402,15 @@ export default function OrganizerScreen() {
       const res = await identifyFace(uri, activeEventId);
       setTestFacesCount(res.faces_detected);
       setTestMatches(res.matches);
+      if (res.matches.length === 0) {
+        if (res.faces_detected === 0) {
+          setTestError('No face detected in test photo.');
+        } else if (res.total_event_vectors === 0) {
+          setTestError('This event has 0 indexed photos on the server! Click "Sync / Re-index Google Drive" below.');
+        } else {
+          setTestError('Face detected, but no matching photos found in this event.');
+        }
+      }
     } catch (err: unknown) {
       setTestError(err instanceof Error ? err.message : 'Test search failed');
     } finally {
@@ -534,10 +572,38 @@ export default function OrganizerScreen() {
             </Pressable>
           </View>
 
+          {/* Sync / Re-sync Drive Photos button */}
+          <Pressable
+            onPress={handleResyncCurrentEvent}
+            disabled={isIngesting}
+            style={[styles.resyncBtn, isIngesting && { opacity: 0.6 }]}
+          >
+            <Ionicons name="sync-outline" size={16} color={COLORS.accent} />
+            <Text style={styles.resyncBtnText}>
+              {isIngesting ? 'Syncing Drive Photos...' : 'Sync / Re-index Google Drive'}
+            </Text>
+          </Pressable>
+
           {/* Danger zone: clear photos */}
           <Pressable onPress={handleDeleteEvent} style={styles.deleteEventBtn}>
             <Ionicons name="trash-outline" size={15} color={COLORS.error} />
             <Text style={styles.deleteEventBtnText}>Wipe Photos for this Event</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {/* ── 4a. Zero Vectors Warning Banner (if event photos not indexed) ───── */}
+      {activeEventId && stats && stats.total_vectors === 0 && !isIngesting ? (
+        <View style={styles.zeroVectorsBanner}>
+          <Ionicons color={COLORS.warning} name="warning-outline" size={24} />
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text style={styles.zeroVectorsTitle}>0 Photos Indexed for this Event</Text>
+            <Text style={styles.zeroVectorsSubtitle}>
+              Attendees won't find matches until photos are indexed into the database.
+            </Text>
+          </View>
+          <Pressable onPress={handleResyncCurrentEvent} style={styles.bannerSyncBtn}>
+            <Text style={styles.bannerSyncBtnText}>Sync Now</Text>
           </Pressable>
         </View>
       ) : null}
@@ -1111,6 +1177,54 @@ const styles = StyleSheet.create({
     color: COLORS.error,
     fontSize: 12,
     fontWeight: '600',
+  },
+  resyncBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: COLORS.surfaceSoft,
+    borderColor: COLORS.accent,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingVertical: 12,
+    marginTop: 4,
+  },
+  resyncBtnText: {
+    color: COLORS.accent,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  zeroVectorsBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: 'rgba(255, 179, 0, 0.1)',
+    borderColor: 'rgba(255, 179, 0, 0.35)',
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 14,
+  },
+  zeroVectorsTitle: {
+    color: COLORS.warning,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  zeroVectorsSubtitle: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  bannerSyncBtn: {
+    backgroundColor: COLORS.warning,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  bannerSyncBtnText: {
+    color: '#000',
+    fontSize: 12,
+    fontWeight: '700',
   },
 
   // 4. Stats Banner

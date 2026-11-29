@@ -66,6 +66,8 @@ export type IdentifyResponse = {
   faces_detected: number;
   matches: PhotoMatch[];
   cluster_ids: string[];
+  total_event_vectors?: number;
+  message?: string;
 };
 
 export type AppConfig = {

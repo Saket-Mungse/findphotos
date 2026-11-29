@@ -49,6 +49,7 @@ export default function AttendeeScreen() {
   const [isSearching, setIsSearching] = useState(false);
   const [matches, setMatches] = useState<PhotoMatch[]>([]);
   const [facesDetected, setFacesDetected] = useState(0);
+  const [totalEventVectors, setTotalEventVectors] = useState<number | null>(null);
   const [searchError, setSearchError] = useState('');
 
   // Viewer state
@@ -183,6 +184,7 @@ export default function AttendeeScreen() {
     setIsSearching(true);
     setSearchError('');
     setFacesDetected(0);
+    setTotalEventVectors(null);
     setMatches([]);
     setShowResults(true);
 
@@ -190,6 +192,7 @@ export default function AttendeeScreen() {
       const data = await identifyFace(capturedUri, activeEventId);
       setFacesDetected(data.faces_detected);
       setMatches(data.matches);
+      setTotalEventVectors(data.total_event_vectors ?? null);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to identify face';
       setSearchError(message);
@@ -204,6 +207,7 @@ export default function AttendeeScreen() {
     setSearchError('');
     setCapturedUri(null);
     setFacesDetected(0);
+    setTotalEventVectors(null);
   };
 
   // ── Download Helpers ──────────────────────────────────────────────────────
@@ -479,8 +483,10 @@ export default function AttendeeScreen() {
               <Text style={styles.emptyTitle}>No Matching Photos Found</Text>
               <Text style={styles.emptyText}>
                 {facesDetected === 0
-                  ? 'No face was detected in your selfie. Please try a clearer photo.'
-                  : 'Your face was detected, but no matching photos were found in this event.'}
+                  ? 'No face was detected in your selfie. Please try a clearer, well-lit photo.'
+                  : totalEventVectors === 0
+                  ? `No photos are currently indexed on the server for "${eventName || activeEventId}". The organizer needs to click "Sync Drive" in the dashboard.`
+                  : 'Your face was detected, but no matching photos were found in this event. (Tip: Try taking a selfie in good lighting or without accessories).'}
               </Text>
               <Pressable onPress={openCamera} style={styles.retryButton}>
                 <Text style={styles.retryText}>Try Another Photo</Text>
