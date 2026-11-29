@@ -121,7 +121,8 @@ from collections import OrderedDict as _OD
 PHOTO_CACHE_DIR = Path(__file__).resolve().parent / "photo_cache"
 PHOTO_CACHE_DIR.mkdir(exist_ok=True)
 
-_PHOTO_CACHE_MAX = int(os.environ.get("PHOTO_CACHE_MAX", "200"))
+# Cap at 3 files to strictly prevent OOM restarts on 512MB RAM instances
+_PHOTO_CACHE_MAX = int(os.environ.get("PHOTO_CACHE_MAX", "3"))
 _photo_cache: _OD[str, bytes] = _OD()
 _photo_cache_lock = threading.Lock()
 
@@ -417,8 +418,16 @@ def _process_drive_file(file_id: str, filename: str, subfolder: str, event_id: s
     try:
         raw = _download_drive_file(file_id)
         img = _bytes_to_cv2(raw)
+        del raw  # Free raw bytes buffer immediately
         if img is None:
             return 0
+
+        # Downscale high-resolution photos to max 1280px to prevent 512MB RAM OOM crashes
+        h, w = img.shape[:2]
+        if max(h, w) > 1280:
+            scale = 1280.0 / max(h, w)
+            img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+
         embeddings = _extract_embeddings(img)
         pairs = []
         for emb in embeddings:
@@ -434,7 +443,7 @@ def _process_drive_file(file_id: str, filename: str, subfolder: str, event_id: s
         _upsert_faces_batch(pairs)  # single HTTP call for all faces in this image
         
         # Aggressive garbage collection to keep 512MB RAM instances from crashing
-        del raw, img, embeddings, pairs
+        del img, embeddings, pairs
         import gc
         gc.collect()
         
@@ -574,8 +583,15 @@ async def identify(
     """
     image_bytes = await file.read()
     img = _bytes_to_cv2(image_bytes)
+    del image_bytes  # Free image bytes buffer immediately
     if img is None:
         raise HTTPException(status_code=400, detail="Cannot decode image")
+
+    # Downscale high-resolution selfies to max 1280px to save memory
+    h, w = img.shape[:2]
+    if max(h, w) > 1280:
+        scale = 1280.0 / max(h, w)
+        img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
 
     # Use 0.35 min detection score for selfies (casual selfie lighting/angles)
     embeddings = _extract_embeddings(img, min_det_score=0.35)
@@ -813,7 +829,7 @@ def download_zip(payload: ZipDownloadRequest):
             logger.error(f"Failed to fetch photo {item.drive_file_id} for ZIP: {e}")
             return None
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         fetched = list(pool.map(_fetch_item, payload.photos))
 
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
