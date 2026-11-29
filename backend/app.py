@@ -61,8 +61,16 @@ from qdrant_client.models import Distance, FieldCondition, Filter, MatchAny, Poi
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
-QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY", "") or None
+CLOUD_QDRANT_URL = "https://6d6d2a82-1200-46f6-b342-fa4a28a706ff.us-west-1-0.aws.cloud.qdrant.io"
+CLOUD_QDRANT_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhY2Nlc3MiOiJtIiwic3ViamVjdCI6ImFwaS1rZXk6NDA1OTgwMGItMmQ4NS00OTNmLWI3M2UtZjIwMWNkZjI1NzEyIn0.p-umy8mLXA3PMWX6r28c3DE2qQHPWvOyvkK6xphYLvE"
+
+raw_qdrant_url = os.environ.get("QDRANT_URL", "").strip()
+if not raw_qdrant_url or raw_qdrant_url.lower() in ("embedded", "local", ":memory:"):
+    QDRANT_URL = CLOUD_QDRANT_URL
+else:
+    QDRANT_URL = raw_qdrant_url
+
+QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY") or CLOUD_QDRANT_KEY
 QDRANT_COLLECTION = os.environ.get("QDRANT_COLLECTION", "faces")
 GOOGLE_SA_JSON = os.environ.get("GOOGLE_SA_JSON", "")      # JSON string
 DRIVE_FOLDER_ID = os.environ.get("DRIVE_FOLDER_ID", "")
@@ -205,7 +213,7 @@ async def lifespan(app: FastAPI):
             state.qdrant = QdrantClient(path=db_path)
             logger.info(f"Qdrant running in embedded local mode at {db_path} ✅")
         else:
-            state.qdrant = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY, timeout=3.0)
+            state.qdrant = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY, timeout=15.0)
             state.qdrant.get_collections()
             logger.info(f"Qdrant server connected at {QDRANT_URL} ✅")
         _ensure_collection(state.qdrant)
