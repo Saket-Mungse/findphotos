@@ -135,24 +135,37 @@ PHOTO_CACHE_DIR.mkdir(exist_ok=True)
 _PHOTO_CACHE_MAX = int(os.environ.get("PHOTO_CACHE_MAX", "3"))
 _photo_cache: _OD[str, bytes] = _OD()
 _photo_cache_lock = threading.Lock()
+_drive_dl_sem = threading.Semaphore(2)
 
 
-def _get_photo_bytes(file_id: str) -> bytes:
-    """Return raw photo bytes, using the in-memory cache to avoid re-downloading."""
-    with _photo_cache_lock:
-        if file_id in _photo_cache:
-            # Move to end (most-recently used) — keep cache warm
-            _photo_cache.move_to_end(file_id)
-            return _photo_cache[file_id]
+def _release_memory():
+    """Force Python GC and ask glibc on Linux to return freed heap arenas to OS."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _get_photo_bytes(file_id: str, cache_in_ram: bool = True) -> bytes:
+    """Return raw photo bytes, using disk/RAM cache with concurrency cap to prevent OOM."""
+    if cache_in_ram:
+        with _photo_cache_lock:
+            if file_id in _photo_cache:
+                _photo_cache.move_to_end(file_id)
+                return _photo_cache[file_id]
 
     disk_file = PHOTO_CACHE_DIR / f"{file_id}.img"
     if disk_file.exists():
         try:
             raw = disk_file.read_bytes()
-            with _photo_cache_lock:
-                if len(_photo_cache) >= _PHOTO_CACHE_MAX:
-                    _photo_cache.popitem(last=False)
-                _photo_cache[file_id] = raw
+            if cache_in_ram and len(raw) <= 2_000_000:
+                with _photo_cache_lock:
+                    if len(_photo_cache) >= _PHOTO_CACHE_MAX:
+                        _photo_cache.popitem(last=False)
+                    _photo_cache[file_id] = raw
             return raw
         except Exception:
             pass
@@ -160,27 +173,35 @@ def _get_photo_bytes(file_id: str) -> bytes:
     import time
     last_err = None
     raw = None
-    for attempt in range(3):
-        try:
-            raw = _download_drive_file(file_id)
+    with _drive_dl_sem:
+        # Re-check disk cache in case a concurrent thread just fetched it
+        if disk_file.exists():
             try:
-                disk_file.write_bytes(raw)
+                return disk_file.read_bytes()
             except Exception:
                 pass
-            break
-        except Exception as e:
-            last_err = e
-            time.sleep(0.3 * (attempt + 1))
+        for attempt in range(3):
+            try:
+                raw = _download_drive_file(file_id)
+                try:
+                    disk_file.write_bytes(raw)
+                except Exception:
+                    pass
+                break
+            except Exception as e:
+                last_err = e
+                time.sleep(0.3 * (attempt + 1))
 
     if raw is None:
         logger.error(f"Error fetching photo {file_id}: {last_err}")
         raise last_err or HTTPException(status_code=500, detail="Failed to fetch image")
 
-    with _photo_cache_lock:
-        if file_id not in _photo_cache:
-            if len(_photo_cache) >= _PHOTO_CACHE_MAX:
-                _photo_cache.popitem(last=False)  # evict oldest
-            _photo_cache[file_id] = raw
+    if cache_in_ram and len(raw) <= 2_000_000:
+        with _photo_cache_lock:
+            if file_id not in _photo_cache:
+                if len(_photo_cache) >= _PHOTO_CACHE_MAX:
+                    _photo_cache.popitem(last=False)  # evict oldest
+                _photo_cache[file_id] = raw
     return raw
 
 # Per-thread Drive service — httplib2 is NOT thread-safe, so each worker
@@ -508,17 +529,16 @@ def _process_drive_file(file_id: str, filename: str, subfolder: str, event_id: s
                 "filename": filename,
             }))
         _upsert_faces_batch(pairs)  # single HTTP call for all faces in this image
+        faces_count = len(pairs)
         
         # Aggressive garbage collection to keep 512MB RAM instances from crashing
         del img, embeddings, pairs
-        import gc
-        gc.collect()
-        
-        return len(pairs)
+        _release_memory()
+
+        return faces_count
     except Exception as e:
         logger.error(f"Error processing {filename}: {e}")
-        import gc
-        gc.collect()
+        _release_memory()
         return 0
 
 
@@ -914,7 +934,7 @@ class ZipDownloadRequest(pydantic.BaseModel):
 def download_zip(payload: ZipDownloadRequest):
     """
     Given a list of drive_file_ids and filenames, download them from Drive
-    (or cache), bundle them into a ZIP file, and return as a stream.
+    one-by-one, bundle into a ZIP stream without holding all photos in RAM at once.
     """
     if not payload.photos:
         raise HTTPException(status_code=400, detail="No photos provided for download")
@@ -922,81 +942,95 @@ def download_zip(payload: ZipDownloadRequest):
     zip_buffer = io.BytesIO()
     seen_names = set()
 
-    def _fetch_item(item):
-        try:
-            raw = _get_photo_bytes(item.drive_file_id)
-            name = item.filename.strip() if item.filename else f"photo_{item.drive_file_id[:8]}.jpg"
-            if not os.path.splitext(name)[1]:
-                name = f"{name}.jpg"
-            return (item.drive_file_id, name, raw)
-        except Exception as e:
-            logger.error(f"Failed to fetch photo {item.drive_file_id} for ZIP: {e}")
-            return None
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fetched = list(pool.map(_fetch_item, payload.photos))
-
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        for res in fetched:
-            if not res:
-                continue
-            fid, name, raw = res
-            if name in seen_names:
-                base, ext = os.path.splitext(name)
-                name = f"{base}_{fid[:6]}{ext}"
-            seen_names.add(name)
-            zf.writestr(name, raw)
+    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_STORED) as zf:
+        for item in payload.photos:
+            try:
+                raw = _get_photo_bytes(item.drive_file_id, cache_in_ram=False)
+                name = item.filename.strip() if item.filename else f"photo_{item.drive_file_id[:8]}.jpg"
+                if not os.path.splitext(name)[1]:
+                    name = f"{name}.jpg"
+                if name in seen_names:
+                    base, ext = os.path.splitext(name)
+                    name = f"{base}_{item.drive_file_id[:6]}{ext}"
+                seen_names.add(name)
+                zf.writestr(name, raw)
+                del raw
+            except Exception as e:
+                logger.error(f"Failed to fetch photo {item.drive_file_id} for ZIP: {e}")
 
     zip_bytes = zip_buffer.getvalue()
+    zip_buffer.close()
+    _release_memory()
     headers = {
         "Content-Disposition": 'attachment; filename="event_photos.zip"',
         "Access-Control-Expose-Headers": "Content-Disposition",
-        "Content-Length": str(len(zip_bytes))
+        "Content-Length": str(len(zip_bytes)),
     }
     return Response(content=zip_bytes, media_type="application/zip", headers=headers)
 
-    pass
-    if False:
-        for item in payload.photos:
-            try:
-                photo_bytes = _get_photo_bytes(item.drive_file_id)
-                # Ensure unique filenames in zip to prevent overwrites
-                name = item.filename
-                if name in seen_names:
-                    base, ext = os.path.splitext(name)
-                    name = f"{base}_{item.drive_file_id[:8]}{ext}"
-                seen_names.add(name)
-                
-                zf.writestr(name, photo_bytes)
-            except Exception as e:
-                logger.error(f"Failed to fetch photo {item.drive_file_id} for ZIP: {e}")
-                # We skip failed downloads so the rest of the zip succeeds
 
-    zip_buffer.seek(0)
-    
-    headers = {
-        "Content-Disposition": 'attachment; filename="event_photos.zip"',
-        "Access-Control-Expose-Headers": "Content-Disposition"
-    }
-    
-    return StreamingResponse(
-        zip_buffer,
-        media_type="application/zip",
-        headers=headers
-    )
+def _make_thumbnail_jpeg(raw: bytes, max_dim: int = 720) -> bytes:
+    """Resize large Drive photos down to a compact JPEG thumbnail so gallery grids never OOM."""
+    from PIL import Image as PILImage, ImageOps
+    with io.BytesIO(raw) as bio:
+        pil_img = PILImage.open(bio)
+        try:
+            pil_img.draft("RGB", (max_dim, max_dim))
+        except Exception:
+            pass
+        pil_img = ImageOps.exif_transpose(pil_img)
+        if max(pil_img.size) > max_dim:
+            pil_img.thumbnail((max_dim, max_dim), PILImage.Resampling.BILINEAR)
+        if pil_img.mode != "RGB":
+            pil_img = pil_img.convert("RGB")
+        out = io.BytesIO()
+        pil_img.save(out, format="JPEG", quality=80, optimize=True)
+        pil_img.close()
+        return out.getvalue()
 
 
 @app.get("/photo/{file_id}")
-def get_photo(file_id: str):
+def get_photo(file_id: str, download: int = Query(default=0)):
     """
     Proxy a Google Drive image through the backend.
-    - JPEG, PNG, WebP: served as-is (browsers render natively).
-    - HEIC, BMP, TIFF, and any other format: converted to JPEG via Pillow
-      so the browser always receives a renderable image (never a download).
-    Response is cached by the browser for 24 hours.
+    - Gallery preview (download=0): returns a compact <=720px JPEG thumbnail (cached on disk)
+      so rendering 24 gallery tiles concurrently stays well under Render's 512MB RAM cap.
+    - Explicit download (download=1): returns the full-resolution original file.
     """
     try:
-        raw = _get_photo_bytes(file_id)  # served from cache if previously fetched
+        if not download:
+            thumb_file = PHOTO_CACHE_DIR / f"{file_id}.thumb.jpg"
+            if thumb_file.exists():
+                return Response(
+                    content=thumb_file.read_bytes(),
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "public, max-age=86400"},
+                )
+
+            raw = _get_photo_bytes(file_id, cache_in_ram=False)
+            is_jpeg = raw[:2] == b'\xff\xd8'
+            is_png = raw[:8] == b'\x89PNG\r\n\x1a\n'
+            is_webp = len(raw) > 12 and raw[8:12] == b'WEBP'
+
+            if len(raw) <= 350_000 and (is_jpeg or is_png or is_webp):
+                mime = "image/jpeg" if is_jpeg else ("image/png" if is_png else "image/webp")
+                return Response(content=raw, media_type=mime,
+                                headers={"Cache-Control": "public, max-age=86400"})
+
+            thumb_bytes = _make_thumbnail_jpeg(raw, max_dim=720)
+            del raw
+            try:
+                thumb_file.write_bytes(thumb_bytes)
+            except Exception:
+                pass
+            _release_memory()
+            return Response(
+                content=thumb_bytes,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
+
+        raw = _get_photo_bytes(file_id, cache_in_ram=False)
 
         # Identify browser-safe formats by magic bytes
         is_jpeg = raw[:2] == b'\xff\xd8'
@@ -1014,11 +1048,13 @@ def get_photo(file_id: str):
                             headers={"Cache-Control": "public, max-age=86400"})
 
         # Non-browser-safe format (HEIC, BMP, TIFF …) → convert to JPEG via Pillow.
-        # pillow-heif is registered at startup so HEIC/HEIF open transparently.
         from PIL import Image as PILImage
         pil_img = PILImage.open(io.BytesIO(raw)).convert("RGB")
         buf = io.BytesIO()
         pil_img.save(buf, format="JPEG", quality=85, optimize=True)
+        pil_img.close()
+        del raw
+        _release_memory()
         return Response(
             content=buf.getvalue(),
             media_type="image/jpeg",
