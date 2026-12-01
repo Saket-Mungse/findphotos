@@ -32,6 +32,7 @@ export type IngestStatus = {
   total_images: number;
   processed: number;
   faces_found: number;
+  error?: string;
 };
 
 export type FolderPreview = {

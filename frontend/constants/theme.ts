@@ -8,4 +8,5 @@ export const COLORS = {
   accent: '#6C63FF',
   error: '#FF6B81',
   success: '#4CD97B',
+  warning: '#F59E0B',
 } as const;

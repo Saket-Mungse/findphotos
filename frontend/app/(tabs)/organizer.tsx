@@ -242,6 +242,9 @@ export default function OrganizerScreen() {
               if (pollRef.current) clearInterval(pollRef.current);
               pollRef.current = null;
               setIsIngesting(false);
+              if (status.error) {
+                setError(status.error);
+              }
               loadEvents();
               loadStats(saved.event_id);
               loadGalleryPage(0, false, saved.event_id);
@@ -287,6 +290,9 @@ export default function OrganizerScreen() {
             if (pollRef.current) clearInterval(pollRef.current);
             pollRef.current = null;
             setIsIngesting(false);
+            if (status.error) {
+              alert('Sync error: ' + status.error);
+            }
             loadStats(activeEventId);
             loadGalleryPage(0, false, activeEventId);
           }

@@ -55,6 +55,7 @@ from database import (
     create_event_record,
     get_photographer_events,
     verify_event_access,
+    set_meta_qdrant_client,
 )
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, FieldCondition, Filter, MatchAny, PointStruct, VectorParams
@@ -114,6 +115,7 @@ class AppState:
     ingestion_faces: int = 0
     ingestion_folder_id: str = ""
     ingestion_event_id: str = ""
+    ingestion_error: str = ""
 
 
 state = AppState()
@@ -217,12 +219,14 @@ async def lifespan(app: FastAPI):
             state.qdrant.get_collections()
             logger.info(f"Qdrant server connected at {QDRANT_URL} ✅")
         _ensure_collection(state.qdrant)
+        set_meta_qdrant_client(state.qdrant)
         logger.info("Qdrant ready ✅")
     except Exception as e:
         logger.warning(f"Qdrant connection to '{QDRANT_URL}' failed ({e}). Falling back to local embedded storage.")
         db_path = str(Path(__file__).resolve().parent / "qdrant_storage")
         state.qdrant = QdrantClient(path=db_path)
         _ensure_collection(state.qdrant)
+        set_meta_qdrant_client(state.qdrant)
         logger.info(f"Embedded Qdrant ready at {db_path} ✅")
 
     sa_local = Path(__file__).resolve().parent / "service_account.json"
@@ -315,16 +319,53 @@ def _parse_drive_folder_id(link: str) -> str:
       - https://drive.google.com/drive/folders/FOLDER_ID
       - https://drive.google.com/drive/folders/FOLDER_ID?usp=sharing
       - https://drive.google.com/drive/u/0/folders/FOLDER_ID
+      - https://drive.google.com/open?id=FOLDER_ID
       - Or just the raw folder ID string itself
     """
     link = link.strip()
     match = re.search(r'/folders/([a-zA-Z0-9_-]+)', link)
     if match:
         return match.group(1)
+    match_id = re.search(r'[?&]id=([a-zA-Z0-9_-]+)', link)
+    if match_id:
+        return match_id.group(1)
     # If no URL pattern found, treat the whole string as a folder ID
     if re.fullmatch(r'[a-zA-Z0-9_-]+', link):
         return link
     raise ValueError(f"Cannot extract folder ID from: {link}")
+
+
+def _verify_drive_folder_access(folder_id: str):
+    """Verify the service account can read the Google Drive folder, or raise a clear HTTPException."""
+    from googleapiclient.errors import HttpError
+    svc = _get_thread_drive_service()
+    try:
+        meta = svc.files().get(
+            fileId=folder_id,
+            fields="id, name, mimeType",
+            supportsAllDrives=True,
+        ).execute()
+        if meta.get("mimeType") != "application/vnd.google-apps.folder":
+            raise HTTPException(
+                status_code=400,
+                detail="The Google Drive link points to a single file, not a folder. Please paste a Google Drive folder link.",
+            )
+    except HTTPException:
+        raise
+    except HttpError as e:
+        status = getattr(e.resp, "status", 500)
+        if status in (403, 404):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Cannot access this Google Drive folder. Please open Drive Share settings "
+                    "and set General Access to 'Anyone with the link (Viewer)' OR share it with "
+                    "findphotos-bot@findphotos-513110.iam.gserviceaccount.com."
+                ),
+            )
+        raise HTTPException(status_code=502, detail=f"Google Drive API error ({status}): {e}")
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Failed to verify Google Drive folder: {e}")
 
 
 def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -333,19 +374,39 @@ def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b))
 
 
-def _bytes_to_cv2(image_bytes: bytes) -> Optional[np.ndarray]:
-    """Decode image bytes to an OpenCV BGR array, respecting EXIF orientation."""
+def _bytes_to_cv2(image_bytes: bytes, max_dim: Optional[int] = None) -> Optional[np.ndarray]:
+    """Decode image bytes to an OpenCV BGR array, respecting EXIF orientation and max_dim to save RAM."""
     try:
         from PIL import Image as PILImage, ImageOps
-        pil_img = PILImage.open(io.BytesIO(image_bytes))
-        pil_img = ImageOps.exif_transpose(pil_img)  # Auto-rotate smartphone portrait/landscape
-        pil_img = pil_img.convert("RGB")
-        return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+        with io.BytesIO(image_bytes) as bio:
+            pil_img = PILImage.open(bio)
+            if max_dim:
+                try:
+                    # Decode JPEG at reduced resolution in libjpeg directly to avoid huge RAM spikes
+                    pil_img.draft("RGB", (max_dim, max_dim))
+                except Exception:
+                    pass
+            pil_img = ImageOps.exif_transpose(pil_img)  # Auto-rotate smartphone portrait/landscape
+            if max_dim and max(pil_img.size) > max_dim:
+                pil_img.thumbnail((max_dim, max_dim), PILImage.Resampling.BILINEAR)
+            if pil_img.mode != "RGB":
+                pil_img = pil_img.convert("RGB")
+            arr = np.asarray(pil_img)
+            bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+            pil_img.close()
+            del arr
+            return bgr
     except Exception:
         pass
 
     arr = np.frombuffer(image_bytes, dtype=np.uint8)
-    return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is not None and max_dim:
+        h, w = img.shape[:2]
+        if max(h, w) > max_dim:
+            scale = max_dim / float(max(h, w))
+            img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    return img
 
 
 def _extract_embeddings(img: np.ndarray, min_det_score: float = DET_THRESHOLD) -> list[np.ndarray]:
@@ -396,6 +457,8 @@ def _list_drive_images(folder_id: str, subfolder: str = "") -> list[dict]:
             q=f"'{folder_id}' in parents and trashed=false",
             fields="nextPageToken, files(id, name, mimeType)",
             pageToken=page_token,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
         ).execute()
         for item in resp.get("files", []):
             if item["mimeType"] == "application/vnd.google-apps.folder":
@@ -412,29 +475,25 @@ def _list_drive_images(folder_id: str, subfolder: str = "") -> list[dict]:
 def _download_drive_file(file_id: str) -> bytes:
     # Use a per-thread service so concurrent workers don't share httplib2 state
     svc = _get_thread_drive_service()
-    request = svc.files().get_media(fileId=file_id)
+    request = svc.files().get_media(fileId=file_id, supportsAllDrives=True)
     buf = io.BytesIO()
     downloader = MediaIoBaseDownload(buf, request)
     done = False
     while not done:
         _, done = downloader.next_chunk()
-    return buf.getvalue()
+    data = buf.getvalue()
+    buf.close()
+    return data
 
 
 def _process_drive_file(file_id: str, filename: str, subfolder: str, event_id: str) -> int:
     """Download, detect, embed, cluster, batch-upsert. Returns # faces processed."""
     try:
         raw = _download_drive_file(file_id)
-        img = _bytes_to_cv2(raw)
+        img = _bytes_to_cv2(raw, max_dim=1280)
         del raw  # Free raw bytes buffer immediately
         if img is None:
             return 0
-
-        # Downscale high-resolution photos to max 1280px to prevent 512MB RAM OOM crashes
-        h, w = img.shape[:2]
-        if max(h, w) > 1280:
-            scale = 1280.0 / max(h, w)
-            img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
 
         embeddings = _extract_embeddings(img)
         pairs = []
@@ -493,24 +552,58 @@ async def ingest(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+    _verify_drive_folder_access(folder_id)
+
     _lock = threading.Lock()
+
+    def _get_indexed_file_ids(evt_id: str) -> set[str]:
+        existing = set()
+        try:
+            flt = Filter(must=[FieldCondition(key="event_id", match=MatchAny(any=[evt_id]))])
+            offset = None
+            while True:
+                batch, offset = state.qdrant.scroll(
+                    collection_name=QDRANT_COLLECTION,
+                    scroll_filter=flt,
+                    limit=500,
+                    offset=offset,
+                    with_payload=["drive_file_id"],
+                    with_vectors=False,
+                )
+                for pt in batch:
+                    fid = (pt.payload or {}).get("drive_file_id")
+                    if fid:
+                        existing.add(fid)
+                if offset is None:
+                    break
+        except Exception as e:
+            logger.warning(f"Could not check existing indexed files: {e}")
+        return existing
 
     def _run_ingest():
         state.ingestion_running = True
         state.ingestion_processed = 0
         state.ingestion_faces = 0
+        state.ingestion_total = 0
         state.ingestion_folder_id = folder_id
         state.ingestion_event_id = event_id
+        state.ingestion_error = ""
         try:
             logger.info(f"Starting Drive ingestion for folder {folder_id} (Event: {event_id})...")
             files = _list_drive_images(folder_id)
+            already_indexed = _get_indexed_file_ids(event_id)
+            pending_files = [f for f in files if f["id"] not in already_indexed]
             state.ingestion_total = len(files)
-            logger.info(f"Found {len(files)} images — using {WORKER_THREADS} parallel workers")
+            state.ingestion_processed = len(files) - len(pending_files)
+            logger.info(
+                f"Found {len(files)} images ({len(already_indexed)} already indexed, "
+                f"{len(pending_files)} new) — using {WORKER_THREADS} parallel workers"
+            )
 
             with ThreadPoolExecutor(max_workers=WORKER_THREADS) as pool:
                 futures = {
                     pool.submit(_process_drive_file, f["id"], f["name"], f["subfolder_name"], event_id): f
-                    for f in files
+                    for f in pending_files
                 }
                 for future in as_completed(futures):
                     fname = futures[future]["name"]
@@ -524,7 +617,10 @@ async def ingest(
                         state.ingestion_processed += 1
                     logger.info(f"  {fname}: {n} face(s) [{state.ingestion_processed}/{state.ingestion_total}]")
 
-            logger.info(f"Ingestion complete — {state.ingestion_faces} faces upserted")
+            logger.info(f"Ingestion complete — {state.ingestion_faces} new faces upserted")
+        except Exception as e:
+            logger.error(f"Ingestion failed for folder {folder_id}: {e}")
+            state.ingestion_error = str(e)
         finally:
             state.ingestion_running = False
 
@@ -541,6 +637,7 @@ def ingest_status():
         "total_images": state.ingestion_total,
         "processed": state.ingestion_processed,
         "faces_found": state.ingestion_faces,
+        "error": state.ingestion_error,
     }
 
 
@@ -560,7 +657,12 @@ async def ingest_preview(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    files = _list_drive_images(folder_id)
+    _verify_drive_folder_access(folder_id)
+    try:
+        files = _list_drive_images(folder_id)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Failed to list Google Drive images: {e}")
+
     subfolders: dict[str, list[str]] = {}
     for f in files:
         sub = f["subfolder_name"]
@@ -590,16 +692,10 @@ async def identify(
       5. Fallback to raw nearest-neighbour results (threshold >= 0.28).
     """
     image_bytes = await file.read()
-    img = _bytes_to_cv2(image_bytes)
+    img = _bytes_to_cv2(image_bytes, max_dim=1280)
     del image_bytes  # Free image bytes buffer immediately
     if img is None:
         raise HTTPException(status_code=400, detail="Cannot decode image")
-
-    # Downscale high-resolution selfies to max 1280px to save memory
-    h, w = img.shape[:2]
-    if max(h, w) > 1280:
-        scale = 1280.0 / max(h, w)
-        img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
 
     # Use 0.35 min detection score for selfies (casual selfie lighting/angles)
     embeddings = _extract_embeddings(img, min_det_score=0.35)
